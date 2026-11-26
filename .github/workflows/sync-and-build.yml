@@ -287,9 +287,15 @@ jobs:
           apk=$(find apps/mobile/android/app/build -name '*-release.apk' | head -1)
           [ -n "$apk" ] || { echo "::error::No release APK was built."; exit 1; }
           apksigner=$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
-          expected=$(keytool -exportcert -keystore "$RUNNER_TEMP/release.p12" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" | sha256sum | cut -d' ' -f1)
-          actual=$("$apksigner" verify --print-certs "$apk" | sed -nE 's/^Signer #1 certificate SHA-256 digest: //p')
-          if [ "$expected" != "$actual" ]; then
+          # Certificate fingerprints are public: every APK carries its certificate.
+          expected=$(keytool -list -v -keystore "$RUNNER_TEMP/release.p12" -storepass:env KEYSTORE_PASSWORD -alias "$KEY_ALIAS" \
+            | sed -nE 's/^[[:space:]]*SHA256: ([0-9A-Fa-f:]+)[[:space:]]*$/\1/p' | tr -d ':' | tr 'A-F' 'a-f')
+          signers=$("$apksigner" verify --print-certs "$apk" \
+            | grep -oiE 'certificate SHA-256 digest: [0-9a-f]{64}' | awk '{print tolower($NF)}' | sort -u)
+          echo "Release key SHA-256: ${expected:-<none>}"
+          echo "APK signer SHA-256:  ${signers:-<none>}"
+          if [ -z "$expected" ] || [ "$signers" != "$expected" ]; then
+            "$apksigner" verify --print-certs "$apk" || true
             echo "::error::The APK is not signed with the release key."
             exit 1
           fi
