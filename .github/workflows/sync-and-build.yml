@@ -210,6 +210,23 @@ jobs:
           distribution: temurin
           java-version: 17
 
+      # Fails in seconds instead of after the 25-minute build when the
+      # password or alias does not open the keystore.
+      - name: Open the keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.p12"
+          # Compare with `sha256sum` of the local file when the check fails.
+          echo "Keystore SHA-256: $(sha256sum "$RUNNER_TEMP/release.p12" | cut -d' ' -f1)"
+          if ! out=$(keytool -list -keystore "$RUNNER_TEMP/release.p12" -storepass:env KEYSTORE_PASSWORD -alias "$KEY_ALIAS" 2>&1); then
+            echo "$out"
+            echo "::error::ANDROID_KEYSTORE_PASSWORD or ANDROID_KEY_ALIAS does not open the keystore in ANDROID_KEYSTORE_BASE64."
+            exit 1
+          fi
+
       - name: Generate the Android project
         working-directory: apps/mobile
         env:
@@ -250,11 +267,9 @@ jobs:
       - name: Build release APK
         working-directory: apps/mobile/android
         env:
-          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
         run: |
-          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.p12"
           ./gradlew assembleRelease --no-daemon \
             -PreactNativeArchitectures=arm64-v8a \
             -Pandroid.injected.signing.store.file="$RUNNER_TEMP/release.p12" \
