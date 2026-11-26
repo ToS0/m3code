@@ -229,6 +229,23 @@ jobs:
           grep -E "versionCode $code\$" build.gradle
           grep -E "versionName \".+-nightly\.$STAMP\"" build.gradle
 
+      # mlkit genai-speech-recognition 1.0.0-alpha2 is built with Kotlin 2.4,
+      # whose metadata SDK 58's Kotlin 2.2 compiler refuses to read. The APK
+      # still ships kotlin-stdlib 2.4.0, which runs code compiled by 2.2.
+      - name: Let the dictation module read newer Kotlin metadata
+        working-directory: apps/mobile/android
+        run: |
+          cat >> build.gradle <<'GRADLE'
+
+          subprojects { p ->
+            if (p.name == "t3-voice-transcription") {
+              p.tasks.matching { it.name.startsWith("compile") && it.name.endsWith("Kotlin") }.configureEach {
+                it.compilerOptions.freeCompilerArgs.add("-Xskip-metadata-version-check")
+              }
+            }
+          }
+          GRADLE
+
       # GrapheneOS runs only on arm64 Pixels, so one ABI halves the native build.
       - name: Build release APK
         working-directory: apps/mobile/android
