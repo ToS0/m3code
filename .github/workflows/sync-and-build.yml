@@ -1,0 +1,297 @@
+name: Sync and build
+
+# Merges this fork's parent (MiaAI-Lab/m3code) into main once a week or on a
+# manual run. When app code changed since the last build, builds the Linux
+# desktop app and the Android APK into a prerelease and keeps the newest five.
+#
+# Secrets: SYNC_TOKEN (fine-grained token, Contents and Workflows read/write;
+# GITHUB_TOKEN cannot push upstream changes to .github/workflows), and
+# ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS.
+
+on:
+  schedule:
+    # Avoid minute zero, when GitHub scheduled jobs are busiest.
+    # Mondays 03:41 UTC.
+    - cron: "41 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: Build even if no app code changed since the last release
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-and-build
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync upstream
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      build: ${{ steps.plan.outputs.build }}
+      sha: ${{ steps.plan.outputs.sha }}
+      tag: ${{ steps.plan.outputs.tag }}
+      version: ${{ steps.plan.outputs.version }}
+      stamp: ${{ steps.plan.outputs.stamp }}
+    steps:
+      - name: Merge upstream into main
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::Secret SYNC_TOKEN is missing."
+            exit 1
+          fi
+          if ! out=$(gh api -X POST "repos/$GITHUB_REPOSITORY/merge-upstream" -f branch=main 2>&1); then
+            printf '## Upstream sync failed\n\n```\n%s\n```\n\nHTTP 409 is a merge conflict: merge MiaAI-Lab/m3code main locally and push.\n' "$out" >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::merge-upstream failed: $out"
+            exit 1
+          fi
+          echo "Upstream sync: $(jq -r .merge_type <<<"$out")" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Decide whether to build
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force_build }}
+          # Changes only here do not alter the apps.
+          NON_APP: '^(docs/|\.github/|apps/marketing/|.repos/|evals/)|\.md$'
+        run: |
+          set -euo pipefail
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          last_tag=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 100 --json tagName,createdAt \
+            --jq '[.[] | select(.tagName | test("-nightly\\."))] | sort_by(.createdAt) | last | .tagName // empty')
+
+          build=false
+          if [ "$FORCE" = true ] || [ -z "$last_tag" ]; then
+            build=true
+          else
+            last_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$last_tag" --jq .sha)
+            if [ "$last_sha" != "$sha" ]; then
+              files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$last_sha...$sha" --jq '.files[].filename')
+              app_files=$(printf '%s\n' "$files" | grep . | grep -vE "$NON_APP" || true)
+              # The compare API lists at most 300 files.
+              if [ -n "$app_files" ] || [ "$(printf '%s\n' "$files" | grep -c . || true)" -ge 300 ]; then
+                build=true
+              fi
+            fi
+          fi
+
+          base=$(gh api -H "Accept: application/vnd.github.raw+json" "repos/$GITHUB_REPOSITORY/contents/apps/desktop/package.json?ref=$sha" | jq -r .version)
+          stamp="$(date -u +%Y%m%d).$GITHUB_RUN_NUMBER"
+          version="${base%%-*}-nightly.$stamp"
+          {
+            echo "build=$build"
+            echo "sha=$sha"
+            echo "stamp=$stamp"
+            echo "version=$version"
+            echo "tag=v$version"
+          } >> "$GITHUB_OUTPUT"
+          echo "Build: $build (main $sha, last release ${last_tag:-none})" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Create draft release
+        if: steps.plan.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.plan.outputs.tag }}
+          SHA: ${{ steps.plan.outputs.sha }}
+        run: |
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --prerelease \
+            --target "$SHA" --title "$TAG" --notes "Built from $SHA."
+
+  desktop:
+    name: Desktop Linux x64
+    needs: sync
+    if: needs.sync.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      # No stored token: dependency install scripts must not be able to push.
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.sync.outputs.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            /*
+            !/.repos/
+          sparse-checkout-cone-mode: false
+
+      - uses: ./.github/actions/setup-apt-mirrors
+
+      - name: Install Linux build libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsecret-1-dev pkg-config libgtk-3-0t64 libnss3 libasound2t64 libgbm1 imagemagick
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+
+      - name: Setup dependencies
+        uses: ./.github/actions/setup-ci-deps
+        with:
+          install-args: --filter=t3... --filter=@t3tools/web... --filter=@t3tools/desktop... --filter=@t3tools/scripts...
+
+      - name: Align package versions to the build version
+        run: node scripts/update-release-package-versions.ts "${{ needs.sync.outputs.version }}"
+
+      # The nightly version makes electron-builder write a nightly update feed
+      # for GITHUB_REPOSITORY, so the installed AppImage updates from this fork.
+      - name: Build AppImage
+        env:
+          T3CODE_RELEASE_CHANNEL: dev
+        run: |
+          node scripts/build-desktop-artifact.ts --platform linux --target AppImage --arch x64 \
+            --build-version "${{ needs.sync.outputs.version }}" --verbose
+
+      - name: Upload to the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.sync.outputs.tag }}
+        run: |
+          shopt -s nullglob
+          files=(release/*.AppImage release/*.deb release/*.blockmap)
+          for f in release/*.yml; do
+            [[ "$f" == */builder-debug.yml ]] || files+=("$f")
+          done
+          ls -l "${files[@]}"
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "${files[@]}"
+
+  android:
+    name: Android APK
+    needs: sync
+    if: needs.sync.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    # Signing secrets go only to the steps that need them, never to installs.
+    steps:
+      - name: Check signing secrets
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ]; then
+            echo "::error::ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD and ANDROID_KEY_ALIAS must be set."
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.sync.outputs.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            /*
+            !/.repos/
+          sparse-checkout-cone-mode: false
+
+      - name: Setup dependencies
+        uses: ./.github/actions/setup-ci-deps
+        with:
+          install-args: --filter=@t3tools/mobile...
+
+      - name: Setup Java
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Generate the Android project
+        working-directory: apps/mobile
+        env:
+          APP_VARIANT: production
+          EXPO_NO_GIT_STATUS: "1"
+        run: ./node_modules/.bin/expo prebuild --clean --platform android --no-install
+
+      # Android installs an update only over a higher versionCode; minutes since
+      # the epoch always grow and stay below the 2100000000 limit.
+      - name: Stamp version
+        working-directory: apps/mobile/android/app
+        env:
+          STAMP: ${{ needs.sync.outputs.stamp }}
+        run: |
+          code=$(( $(date -u +%s) / 60 ))
+          sed -E -i "s/versionCode [0-9]+/versionCode $code/; s/versionName \"([^\"]+)\"/versionName \"\1-nightly.$STAMP\"/" build.gradle
+          grep -E "versionCode $code\$" build.gradle
+          grep -E "versionName \".+-nightly\.$STAMP\"" build.gradle
+
+      # GrapheneOS runs only on arm64 Pixels, so one ABI halves the native build.
+      - name: Build release APK
+        working-directory: apps/mobile/android
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.p12"
+          ./gradlew assembleRelease --no-daemon \
+            -PreactNativeArchitectures=arm64-v8a \
+            -Pandroid.injected.signing.store.file="$RUNNER_TEMP/release.p12" \
+            -Pandroid.injected.signing.store.password="$KEYSTORE_PASSWORD" \
+            -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
+            -Pandroid.injected.signing.key.password="$KEYSTORE_PASSWORD"
+
+      # Expo's template signs release with the debug key; this fails the build
+      # if the injected release key did not take effect.
+      - name: Verify the release signature
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          apk=$(find apps/mobile/android/app/build -name '*-release.apk' | head -1)
+          [ -n "$apk" ] || { echo "::error::No release APK was built."; exit 1; }
+          apksigner=$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          expected=$(keytool -exportcert -keystore "$RUNNER_TEMP/release.p12" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" | sha256sum | cut -d' ' -f1)
+          actual=$("$apksigner" verify --print-certs "$apk" | sed -nE 's/^Signer #1 certificate SHA-256 digest: //p')
+          if [ "$expected" != "$actual" ]; then
+            echo "::error::The APK is not signed with the release key."
+            exit 1
+          fi
+          cp "$apk" "$RUNNER_TEMP/m3code-${{ needs.sync.outputs.version }}-android-arm64.apk"
+
+      - name: Upload to the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.sync.outputs.tag }}
+        run: gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "$RUNNER_TEMP"/m3code-*-android-arm64.apk
+
+  publish:
+    name: Publish release
+    needs: [sync, desktop, android]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.sync.outputs.tag }}
+    steps:
+      - name: Publish and keep the newest five builds
+        run: |
+          set -euo pipefail
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease
+          gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 100 --json tagName,createdAt \
+            --jq '[.[] | select(.tagName | test("-nightly\\."))] | sort_by(.createdAt) | reverse | .[5:] | .[].tagName' |
+            while read -r old; do
+              echo "Deleting $old"
+              gh release delete "$old" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes
+            done
+
+  discard:
+    name: Discard failed draft
+    needs: [sync, desktop, android]
+    if: failure() && needs.sync.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Delete the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.sync.outputs.tag }}
+        run: gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes
